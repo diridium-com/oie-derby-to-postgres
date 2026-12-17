@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Diridium Technologies Inc.
+#
+# Builds and tests every push to main and every pull request, on Java 17, 21 and 25, against
+# PostgreSQL 14 (no NULLS NOT DISTINCT) and 18. The tests fail without a PostgreSQL server, so a
+# green run has run them. The e2e job then runs e2e/run.py with the built jar on each OIE release in
+# e2e/engines.txt: the released engine filled on Derby, converted, and started on PostgreSQL.
+#
+# The engine jars the tool takes files from are not published to a Maven repository, so they come
+# from the published OIE distribution, the same source scripts/install-engine-jars.sh uses for
+# local builds. The tarball is cached by version, so it is downloaded once.
+
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+# -C makes every Maven run, the engine-jar install script's included, fail on a
+# checksum mismatch instead of only warning.
+env:
+  MAVEN_ARGS: -C
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21', '25']
+        postgres:
+          # Test-only images, pinned by digest.
+          - { name: '14', image: 'postgres@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059' } # 14.25
+          - { name: '18', image: 'postgres@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1' } # 18.7
+    name: build (Java ${{ matrix.java }}, PostgreSQL ${{ matrix.postgres.name }})
+    services:
+      postgres:
+        image: ${{ matrix.postgres.image }}
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      OIE_TEST_POSTGRES_SERVER: jdbc:postgresql://127.0.0.1:5432/
+      OIE_TEST_POSTGRES_USER: postgres
+      OIE_TEST_POSTGRES_PASSWORD: test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      # LockTableTest needs a server whose lock table is too small for one transaction to create 30
+      # channels (README, Building). A service container takes no server options, so set them and restart.
+      - name: Give PostgreSQL a small lock table
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$CONTAINER" psql -U postgres -q -c "ALTER SYSTEM SET max_locks_per_transaction = 10" \
+            -c "ALTER SYSTEM SET max_connections = 6" -c "ALTER SYSTEM SET max_wal_senders = 0"
+          docker restart "$CONTAINER"
+          for i in $(seq 1 30); do
+            if docker exec "$CONTAINER" pg_isready -U postgres -q; then break; fi
+            sleep 2
+          done
+          docker exec "$CONTAINER" psql -U postgres -At -c "SHOW max_locks_per_transaction" -c "SHOW max_connections" \
+            -c "SHOW max_wal_senders"
+
+      - name: Resolve the engine version from the POM
+        id: engine
+        run: |
+          MC_VERSION="$(mvn -q -N org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate -Dexpression=mc.version -DforceStdout)"
+          if [ -z "$MC_VERSION" ]; then
+            echo "::error::Could not read mc.version from pom.xml"
+            exit 1
+          fi
+          echo "mc_version=$MC_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Cache OIE distribution
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .oie-dist
+          key: oie-dist-${{ steps.engine.outputs.mc_version }}
+
+      - name: Install engine jars into the local Maven repo
+        env:
+          OIE_DIST_CACHE: ${{ github.workspace }}/.oie-dist
+        run: ./scripts/install-engine-jars.sh
+
+      # verify, not package: StandaloneJarTest runs the packaged jar in the integration-test phase.
+      - name: Build and test
+        run: mvn -B -ntp clean verify
+
+      # A green build with zero tests run is the failure this guards against.
+      - name: Confirm tests actually ran
+        run: |
+          reports=$(find target/surefire-reports -name 'TEST-*.xml' | wc -l)
+          standalone=$(find target/surefire-reports -name 'TEST-*StandaloneJarTest*.xml' | wc -l)
+          if [ "$reports" -eq 0 ] || [ "$standalone" -eq 0 ]; then
+            echo "::error::Test reports: ${reports}, of the standalone jar test: ${standalone}. The test suite did not run."
+            exit 1
+          fi
+          echo "surefire report files: $reports"
+
+      # One leg uploads the jar the e2e job runs: Java 17, as release.yml builds, on PostgreSQL 18.
+      - name: Upload the jar for the e2e job
+        if: matrix.java == '17' && matrix.postgres.name == '18'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tool-jar
+          path: target/oie-derby-to-postgres.jar
+          if-no-files-found: error
+          retention-days: 7
+
+  # The releases the e2e job runs, from e2e/engines.txt, so a release added there is tested. A unit
+  # test (SupportedVersionsTest) checks the tool lists the same ones.
+  engines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List the releases in e2e/engines.txt
+        id: list
+        run: |
+          list="$(awk '!/^#/ && NF { printf "%s\"%s\"", (n++ ? "," : ""), $1 }' e2e/engines.txt)"
+          if [ -z "$list" ]; then
+            echo "::error::e2e/engines.txt lists no releases"
+            exit 1
+          fi
+          echo "list=[${list}]" >> "$GITHUB_OUTPUT"
+          echo "Releases: [${list}]"
+
+  e2e:
+    needs: [build, engines]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: ${{ fromJSON(needs.engines.outputs.list) }}
+    name: e2e (OIE ${{ matrix.engine }})
+    services:
+      postgres:
+        # postgres:18 (18.7). The tool fills its empty postgres database.
+        image: postgres@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The whole engine runs from this tarball, so it is checked against the SHA-256 in
+      # e2e/engines.txt, taken from the release's own sha256sums file.
+      - name: Fetch and check the OIE ${{ matrix.engine }} distribution
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          SHA256="$(awk -v v="$ENGINE" '$1 == v { print $2 }' e2e/engines.txt)"
+          if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::e2e/engines.txt has no SHA-256 for ${ENGINE}"
+            exit 1
+          fi
+          TARBALL="oie_unix_${ENGINE//./_}.tar.gz"
+          curl -fSL -o "$RUNNER_TEMP/$TARBALL" "https://github.com/OpenIntegrationEngine/engine/releases/download/v${ENGINE}/${TARBALL}"
+          echo "${SHA256}  $RUNNER_TEMP/$TARBALL" | sha256sum -c -
+          echo "TARBALL=$RUNNER_TEMP/$TARBALL" >> "$GITHUB_ENV"
+
+      - name: Download the jar
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tool-jar
+          path: jar
+
+      - name: Fill the engine on Derby, convert, start it on PostgreSQL and check it
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 -B e2e/run.py --tarball "$TARBALL" --jar jar/oie-derby-to-postgres.jar \
+            --postgres-url jdbc:postgresql://127.0.0.1:5432/postgres --postgres-user postgres \
+            --postgres-password test --work "$RUNNER_TEMP/e2e"
+
+      - name: Upload engine logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs-${{ matrix.engine }}
+          path: |
+            ${{ runner.temp }}/e2e/oie/logs/
+            ${{ runner.temp }}/e2e/oie/console-*.log
+          if-no-files-found: ignore
+          retention-days: 7

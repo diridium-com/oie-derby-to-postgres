@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Diridium Technologies Inc.
+#
+# Builds the tool on a version tag and stages a DRAFT GitHub Release with the unsigned jar and its
+# .sha256 file:
+#
+#   git tag v1.0.0 && git push origin v1.0.0
+#
+# CI never publishes. From here (RELEASING.md): sign, replacing the draft's jar AND its .sha256
+# with the signed ones, and publish by hand.
+#
+# The tag must match the version in pom.xml, and a tag whose release is already published is
+# refused, so re-running this workflow can never replace a published release's files with an
+# unsigned build. An existing draft is updated.
+#
+# Two jobs, so the token that can write to the repository never shares a job with the build. The
+# build job runs Maven and every package it pulls in with a read-only token, and uploads the jar.
+# The release job holds the write token and runs only gh, to download that jar and create or
+# update the draft.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+# -C makes every Maven run, the engine-jar install script's included, fail on a
+# checksum mismatch instead of only warning.
+env:
+  MAVEN_ARGS: -C
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read      # to find the tagged commit's Build run
+    outputs:
+      asset: ${{ steps.pkg.outputs.asset }}
+    services:
+      postgres:
+        # postgres:18 (18.7), the image build.yml tests against.
+        image: postgres@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      OIE_TEST_POSTGRES_SERVER: jdbc:postgresql://127.0.0.1:5432/
+      OIE_TEST_POSTGRES_USER: postgres
+      OIE_TEST_POSTGRES_PASSWORD: test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      # LockTableTest needs a server whose lock table is too small for one transaction to create 30
+      # channels (README, Building). A service container takes no server options, so set them and restart.
+      - name: Give PostgreSQL a small lock table
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$CONTAINER" psql -U postgres -q -c "ALTER SYSTEM SET max_locks_per_transaction = 10" \
+            -c "ALTER SYSTEM SET max_connections = 6" -c "ALTER SYSTEM SET max_wal_senders = 0"
+          docker restart "$CONTAINER"
+          for i in $(seq 1 30); do
+            if docker exec "$CONTAINER" pg_isready -U postgres -q; then break; fi
+            sleep 2
+          done
+          docker exec "$CONTAINER" psql -U postgres -At -c "SHOW max_locks_per_transaction" -c "SHOW max_connections" \
+            -c "SHOW max_wal_senders"
+
+      # Only a commit whose Build run on main passed becomes a release. A tag pushed right after
+      # the merge waits for that run (tags don't start one of their own).
+      - name: Wait for the tagged commit's Build run to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 120); do
+            RUN="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?head_sha=${GITHUB_SHA}&event=push&branch=main" \
+              --jq '.workflow_runs[0] | select(. != null) | "\(.status) \(.conclusion) \(.html_url)"')"
+            if [ -z "$RUN" ]; then
+              if [ "$i" -ge 10 ]; then
+                echo "::error::No Build run on main for ${GITHUB_SHA}. Tag a commit on main whose Build run passed."
+                exit 1
+              fi
+              echo "No Build run on main for ${GITHUB_SHA} yet; waiting."
+            else
+              read -r STATUS CONCLUSION URL <<< "$RUN"
+              if [ "$STATUS" = "completed" ]; then
+                if [ "$CONCLUSION" = "success" ]; then
+                  echo "Build passed for ${GITHUB_SHA}: ${URL}"
+                  exit 0
+                fi
+                echo "::error::The Build run for ${GITHUB_SHA} finished as '${CONCLUSION}': ${URL}"
+                exit 1
+              fi
+              echo "The Build run for ${GITHUB_SHA} is ${STATUS}; waiting. ${URL}"
+            fi
+            sleep 30
+          done
+          echo "::error::The Build run for ${GITHUB_SHA} did not finish within 60 minutes."
+          exit 1
+
+      - name: Check the tag against the version in pom.xml
+        id: ver
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          HELP=org.apache.maven.plugins:maven-help-plugin:3.5.1
+          POM_VERSION="$(mvn -q -N "$HELP:evaluate" -Dexpression=project.version -DforceStdout)"
+          if [ "$POM_VERSION" != "$VERSION" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is version ${VERSION}, but pom.xml <version> says '${POM_VERSION}'."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "mc_version=$(mvn -q -N "$HELP:evaluate" -Dexpression=mc.version -DforceStdout)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache OIE distribution
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .oie-dist
+          key: oie-dist-${{ steps.ver.outputs.mc_version }}
+
+      - name: Install engine jars into the local Maven repo
+        env:
+          OIE_DIST_CACHE: ${{ github.workspace }}/.oie-dist
+        run: ./scripts/install-engine-jars.sh
+
+      - name: Build and test
+        run: mvn -B -ntp clean verify
+
+      # A green build with zero tests run proves nothing (see build.yml).
+      - name: Confirm tests actually ran
+        run: |
+          reports=$(find target/surefire-reports -name 'TEST-*.xml' | wc -l)
+          standalone=$(find target/surefire-reports -name 'TEST-*StandaloneJarTest*.xml' | wc -l)
+          if [ "$reports" -eq 0 ] || [ "$standalone" -eq 0 ]; then
+            echo "::error::Test reports: ${reports}, of the standalone jar test: ${standalone}. The test suite did not run."
+            exit 1
+          fi
+          echo "surefire report files: $reports"
+
+      - name: Stage the release asset and checksum
+        id: pkg
+        run: |
+          ASSET="oie-derby-to-postgres.jar"
+          if [ ! -f "target/${ASSET}" ]; then
+            echo "::error::target/${ASSET} was not built"; ls -l target || true; exit 1
+          fi
+          mkdir -p out
+          cp "target/${ASSET}" "out/${ASSET}"
+          ( cd out && sha256sum "${ASSET}" > "${ASSET}.sha256" )
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the release asset and checksum for the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-jar
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write    # create or update the draft release
+      actions: read      # download the build job's artifact
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ASSET: ${{ needs.build.outputs.asset }}
+    steps:
+      - name: Download the release asset and checksum
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name release-jar --dir out
+          ( cd out && sha256sum -c "${ASSET}.sha256" )
+
+      - name: Create or update the DRAFT release
+        # Stays a draft: the jar is unsigned. It is signed, the jar and its .sha256 replaced, and
+        # the release published by hand (RELEASING.md).
+        run: |
+          if DRAFT="$(gh release view "$GITHUB_REF_NAME" --json isDraft -q .isDraft 2>&1)"; then
+            if [ "$DRAFT" != "true" ]; then
+              echo "::error::Release ${GITHUB_REF_NAME} is already published. Its files are never replaced; release a new version."
+              exit 1
+            fi
+            echo "A draft exists for ${GITHUB_REF_NAME}; replacing its files."
+            gh release upload "$GITHUB_REF_NAME" "out/${ASSET}" "out/${ASSET}.sha256" --clobber
+          elif [ "$DRAFT" = "release not found" ]; then
+            prerelease=()
+            case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
+            gh release create "$GITHUB_REF_NAME" "out/${ASSET}" "out/${ASSET}.sha256" \
+              --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "" "${prerelease[@]}"
+          else
+            # Anything else (network, permissions) must not be taken for "no release".
+            echo "::error::Could not check for an existing release: $DRAFT"
+            exit 1
+          fi

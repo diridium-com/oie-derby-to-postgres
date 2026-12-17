@@ -1,0 +1,28 @@
+oie-derby-to-postgres is distributed under the terms of the MPL version 2.0 (see
+META-INF/LICENSE). It includes the following.
+
+From Open Integration Engine 4.7.0, distributed under the terms of the MPL version
+2.0. The source code is at https://github.com/OpenIntegrationEngine/engine:
+
+	com.mirth.connect.server.migration.Migrator and ResourceUtil
+	com.mirth.connect.client.core.Version
+	com.mirth.connect.model.util.MigrationException
+	com.mirth.connect.donkey.server.data.jdbc.QuerySource and XmlQuerySource
+	com.mirth.connect.donkey.util.ResourceUtil
+	default.xml and postgres.xml (Donkey's statements)
+	postgres/postgres-database.sql and postgres/postgres-create-startup-lock-table.sql
+
+Distributed under the terms of the Apache License version 2.0 (each library's own
+license and notice files are in META-INF/third-party/):
+
+	Apache Derby
+	Apache Commons DbUtils
+	Apache Commons IO
+	Apache Commons Lang
+	Apache Log4j API
+
+Distributed under the terms of the BSD 2-Clause License (see
+META-INF/third-party/postgresql/, and META-INF/licenses/ for the libraries the
+driver includes):
+
+	PostgreSQL JDBC Driver

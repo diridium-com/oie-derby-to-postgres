@@ -1,0 +1,5 @@
+# The OIE releases the end-to-end check runs, with the SHA-256 of each oie_unix tarball from the
+# release's own sha256sums file. One line per release: version, then SHA-256.
+4.5.2 d1923b3f8871f6ccd93e06060cd2695bbeb7496a24c119d36b8beceeb5322e58
+4.6.0 7c82e79027e671277e1d78d0f7bbb1c53ddf1be476f1e80c2ddbfcf7855900ea
+4.7.0 ab08558873dc6be1e474afaacc46efe94d29c945cd3381c10d0ae548ecb429de

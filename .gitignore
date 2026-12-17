@@ -1,0 +1,13 @@
+target/
+.oie-dist/
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.DS_Store
+__pycache__/
+
+# Signing configuration (machine-specific)
+yubikey-pkcs11.cfg
+certchain.pem
